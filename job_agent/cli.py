@@ -1,23 +1,55 @@
 """CLI-Orchestrierung: suchen → vorfiltern → Volltexte bewerten → Report schreiben."""
 
 import argparse
+import logging
+import math
 import re
 import sys
 from datetime import date, timedelta
 from pathlib import Path
 
-from .api import JobsucheClient
+from .api import JobsucheAuthError, JobsucheClient
 from .report import render_report
 from .scoring import (is_ausbildung_or_praktikum, is_senior_role, is_werkstudent,
                       load_profile, score_job, title_prescreen)
 from .state import SeenJobs
 
+logger = logging.getLogger(__name__)
 
-def _slug(text):
+
+def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
 
 
-def _offer_meta(offer):
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
+def _nonnegative_int(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be a non-negative integer")
+    return number
+
+
+def _match_threshold(value: str) -> int:
+    number = int(value)
+    if not 0 <= number <= 100:
+        raise argparse.ArgumentTypeError("must be between 0 and 100")
+    return number
+
+
+def _nonnegative_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError("must be a finite non-negative number")
+    return number
+
+
+def _offer_meta(offer: dict) -> dict[str, str]:
     ort = offer.get("arbeitsort") or {}
     return {
         "refnr": offer.get("refnr", ""),
@@ -37,15 +69,16 @@ def build_arg_parser():
                     "(Werkstudent + Vollzeit, JD-Match gegen Kandidatenprofil).",
     )
     parser.add_argument("--wo", default="Regensburg", help="Ort der Suche (Standard: Regensburg)")
-    parser.add_argument("--umkreis", type=int, default=50, help="Umkreis in km (Standard: 50)")
+    parser.add_argument("--umkreis", type=_nonnegative_int, default=50,
+                        help="Umkreis in km (Standard: 50)")
     parser.add_argument("--mode", choices=["werkstudent", "vollzeit", "both"], default="both")
-    parser.add_argument("--days", type=int, default=30,
+    parser.add_argument("--days", type=_positive_int, default=30,
                         help="Nur Anzeigen der letzten N Tage (Standard: 30)")
-    parser.add_argument("--min-match", type=int, default=60,
+    parser.add_argument("--min-match", type=_match_threshold, default=60,
                         help="Empfehlungs-Schwelle in %% (Standard: 60)")
-    parser.add_argument("--max-details", type=int, default=40,
+    parser.add_argument("--max-details", type=_nonnegative_int, default=40,
                         help="Max. Volltext-Abrufe pro Modus (Standard: 40)")
-    parser.add_argument("--max-results", type=int, default=200,
+    parser.add_argument("--max-results", type=_positive_int, default=200,
                         help="Max. Suchtreffer pro Suchanfrage (Standard: 200)")
     parser.add_argument("--keywords", nargs="*",
                         help="Zusätzliche Suchbegriffe (ergänzen die Profil-Suchen beider Modi)")
@@ -55,7 +88,7 @@ def build_arg_parser():
                         "(Standard: docs/job-search/ba-job-agent-<ort>.md)")
     parser.add_argument("--state-file", default="docs/job-search/.seen_jobs.json")
     parser.add_argument("--profile", help="Pfad zum Kandidatenprofil (JSON)")
-    parser.add_argument("--delay", type=float, default=1.0,
+    parser.add_argument("--delay", type=_nonnegative_float, default=1.0,
                         help="Pause zwischen API-Anfragen in Sekunden (Standard: 1.0)")
     return parser
 
@@ -117,11 +150,15 @@ def collect_mode(client, profile, mode, args, state):
     for meta, offer in to_detail:
         try:
             details = client.job_details(meta["refnr"])
-        except Exception as exc:  # Auth-Fehler sollen den Lauf abbrechen
-            from .api import JobsucheAuthError
-            if isinstance(exc, JobsucheAuthError):
-                raise
-            rejected.append({**meta, "reason": f"Details nicht abrufbar ({exc})"})
+        except JobsucheAuthError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Unable to fetch details for job reference %s (%s)",
+                meta["refnr"],
+                type(exc).__name__,
+            )
+            rejected.append({**meta, "reason": "Details nicht abrufbar (API-Fehler)"})
             continue
         jd_text = " ".join(filter(None, [
             meta["title"], meta["beruf"],
@@ -165,7 +202,7 @@ def collect_mode(client, profile, mode, args, state):
     }
 
 
-def main(argv=None):
+def main(argv=None) -> int:
     args = build_arg_parser().parse_args(argv)
     profile = load_profile(args.profile)
     client = JobsucheClient(delay_seconds=args.delay)
