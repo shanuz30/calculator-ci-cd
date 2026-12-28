@@ -14,10 +14,10 @@ on:
         default: "both"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  job-agent:
+  test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -30,20 +30,38 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Run tests
-        run: python -m pytest tests/ -q
+        run: python -m pytest -q
+
+  job-agent:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
 
       - name: Run job agent
+        env:
+          SEARCH_LOCATION: ${{ inputs.wo || 'Regensburg' }}
+          SEARCH_MODE: ${{ inputs.mode || 'both' }}
         run: |
           python job_agent.py \
-            --wo "${{ inputs.wo || 'Regensburg' }}" \
-            --mode "${{ inputs.mode || 'both' }}" \
+            --wo "$SEARCH_LOCATION" \
+            --mode "$SEARCH_MODE" \
             --days 30
 
       - name: Commit report if changed
         run: |
           git config user.name "job-agent[bot]"
           git config user.email "job-agent[bot]@users.noreply.github.com"
-          git add docs/job-search/
+          git add -- docs/job-search/.seen_jobs.json docs/job-search/ba-job-agent-*.md
           if git diff --cached --quiet; then
             echo "Keine Änderungen — nichts zu committen."
             exit 0

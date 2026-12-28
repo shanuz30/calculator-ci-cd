@@ -8,8 +8,10 @@ werden.
 """
 
 import base64
+import math
 import os
 import time
+from typing import Any
 
 import requests
 
@@ -23,28 +25,54 @@ class JobsucheAuthError(RuntimeError):
     """401/403 von der API — vermutlich wurde der öffentliche Key rotiert."""
 
 
+class JobsucheResponseError(RuntimeError):
+    """Die Jobsuche-API hat eine unerwartete oder ungültige Antwort geliefert."""
+
+
 def encode_refnr(refnr: str) -> str:
     """Referenznummer wie von der Jobsuche-Webanwendung base64url-kodieren."""
     return base64.urlsafe_b64encode(refnr.encode("utf-8")).decode("ascii")
 
 
 class JobsucheClient:
-    def __init__(self, api_key=None, session=None, delay_seconds=1.0, max_retries=3,
-                 backoff_seconds=2.0):
+    def __init__(
+        self,
+        api_key: str | None = None,
+        session: requests.Session | None = None,
+        delay_seconds: float = 1.0,
+        max_retries: int = 3,
+        backoff_seconds: float = 2.0,
+    ) -> None:
+        if not isinstance(max_retries, int) or isinstance(max_retries, bool) or max_retries < 0:
+            raise ValueError("max_retries must be a non-negative integer")
+        if (
+            not isinstance(delay_seconds, (int, float))
+            or isinstance(delay_seconds, bool)
+            or not math.isfinite(delay_seconds)
+            or delay_seconds < 0
+        ):
+            raise ValueError("delay_seconds must be a finite non-negative number")
+        if (
+            not isinstance(backoff_seconds, (int, float))
+            or isinstance(backoff_seconds, bool)
+            or not math.isfinite(backoff_seconds)
+            or backoff_seconds < 0
+        ):
+            raise ValueError("backoff_seconds must be a finite non-negative number")
         self.api_key = api_key or os.environ.get("JOBSUCHE_API_KEY") or PUBLIC_API_KEY
-        self.session = session or requests.Session()
+        self.session = session if session is not None else requests.Session()
         self.delay_seconds = delay_seconds
         self.max_retries = max_retries
         self.backoff_seconds = backoff_seconds
         self._last_request_ts = 0.0
 
-    def _throttle(self):
+    def _throttle(self) -> None:
         wait = self._last_request_ts + self.delay_seconds - time.monotonic()
         if wait > 0:
             time.sleep(wait)
         self._last_request_ts = time.monotonic()
 
-    def _get(self, path, params=None):
+    def _get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         url = f"{BASE_URL}/{path}"
         headers = {
             "X-API-Key": self.api_key,
@@ -58,7 +86,8 @@ class JobsucheClient:
                 resp = self.session.get(url, params=params, headers=headers, timeout=30)
             except requests.RequestException as exc:
                 last_error = exc
-                time.sleep(self.backoff_seconds * (2 ** attempt))
+                if attempt < self.max_retries:
+                    time.sleep(self.backoff_seconds * (2 ** attempt))
                 continue
             if resp.status_code in (401, 403):
                 raise JobsucheAuthError(
@@ -68,18 +97,40 @@ class JobsucheClient:
                     "Umgebungsvariable JOBSUCHE_API_KEY setzen."
                 )
             if resp.status_code == 429 or resp.status_code >= 500:
-                last_error = RuntimeError(f"HTTP {resp.status_code} für {url}")
-                time.sleep(self.backoff_seconds * (2 ** attempt))
+                last_error = f"HTTP {resp.status_code}"
+                if attempt < self.max_retries:
+                    time.sleep(self.backoff_seconds * (2 ** attempt))
                 continue
             resp.raise_for_status()
-            return resp.json()
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise JobsucheResponseError(
+                    f"Ungültiges JSON von der Jobsuche-API ({path})."
+                ) from exc
+            if not isinstance(data, dict):
+                raise JobsucheResponseError(
+                    f"Unerwartetes Antwortformat von der Jobsuche-API ({path}); "
+                    "ein JSON-Objekt wurde erwartet."
+                )
+            return data
         raise RuntimeError(
             f"Jobsuche-API nach {self.max_retries + 1} Versuchen nicht erreichbar: {last_error}"
         )
 
-    def search(self, was=None, wo=None, umkreis=None, arbeitszeit=None,
-               veroeffentlichtseit=None, angebotsart=1, max_results=200):
+    def search(
+        self,
+        was: str | None = None,
+        wo: str | None = None,
+        umkreis: int | None = None,
+        arbeitszeit: str | None = None,
+        veroeffentlichtseit: int | None = None,
+        angebotsart: int = 1,
+        max_results: int = 200,
+    ) -> list[dict[str, Any]]:
         """Stellenangebote suchen; paginiert und nach refnr dedupliziert."""
+        if not isinstance(max_results, int) or isinstance(max_results, bool) or max_results < 1:
+            raise ValueError("max_results must be a positive integer")
         results = []
         seen = set()
         page, size = 1, 100
@@ -96,19 +147,38 @@ class JobsucheClient:
             if veroeffentlichtseit:
                 params["veroeffentlichtseit"] = veroeffentlichtseit
             data = self._get("jobs", params)
-            offers = data.get("stellenangebote") or []
+            offers = data.get("stellenangebote", [])
+            if offers is None:
+                offers = []
+            if not isinstance(offers, list):
+                raise JobsucheResponseError(
+                    "Unerwartetes Antwortformat von der Jobsuche-API: "
+                    "'stellenangebote' muss eine Liste sein."
+                )
             if not offers:
                 break
+            added = False
             for offer in offers:
+                if not isinstance(offer, dict):
+                    raise JobsucheResponseError(
+                        "Unerwartetes Antwortformat von der Jobsuche-API: "
+                        "ein Stellenangebot ist kein JSON-Objekt."
+                    )
                 refnr = offer.get("refnr")
+                if refnr is not None and not isinstance(refnr, str):
+                    raise JobsucheResponseError(
+                        "Unerwartetes Antwortformat von der Jobsuche-API: "
+                        "eine Referenznummer ist keine Zeichenkette."
+                    )
                 if refnr and refnr not in seen:
                     seen.add(refnr)
                     results.append(offer)
-            if len(offers) < size:
+                    added = True
+            if len(offers) < size or not added:
                 break
             page += 1
         return results[:max_results]
 
-    def job_details(self, refnr):
+    def job_details(self, refnr: str) -> dict[str, Any]:
         """Volltext-Details (inkl. Stellenbeschreibung) zu einer Referenznummer."""
         return self._get(f"jobdetails/{encode_refnr(refnr)}")

@@ -2,10 +2,14 @@
 """Tests für den Job-Agenten — komplett ohne Netzwerkzugriff (Fake-Session)."""
 
 import base64
+import copy
+import json
 
 import pytest
+import requests
 
-from job_agent.api import JobsucheAuthError, JobsucheClient, encode_refnr
+from job_agent.api import (JobsucheAuthError, JobsucheClient,
+                           JobsucheResponseError, encode_refnr)
 from job_agent.cli import build_arg_parser, collect_mode
 from job_agent.report import render_report
 from job_agent.scoring import (is_ausbildung_or_praktikum, is_senior_role,
@@ -36,7 +40,10 @@ class FakeSession:
 
     def get(self, url, params=None, headers=None, timeout=None):
         self.calls.append({"url": url, "params": params, "headers": headers})
-        return self.responses.pop(0)
+        response = self.responses.pop(0)
+        if isinstance(response, BaseException):
+            raise response
+        return response
 
 
 def make_client(responses):
@@ -60,6 +67,11 @@ def test_search_stops_on_short_page_and_dedupes():
     assert client.session.calls[0]["headers"]["X-API-Key"] == "jobboerse-jobsuche"
 
 
+def test_search_accepts_empty_results():
+    client = make_client([FakeResponse(payload={"stellenangebote": []})])
+    assert client.search() == []
+
+
 def test_search_paginates_until_max_results():
     page1 = {"stellenangebote": [{"refnr": f"R{i}"} for i in range(100)]}
     page2 = {"stellenangebote": [{"refnr": "R100"}, {"refnr": "R101"}]}
@@ -67,6 +79,41 @@ def test_search_paginates_until_max_results():
     result = client.search(was="x", max_results=150)
     assert len(result) == 102
     assert len(client.session.calls) == 2
+
+
+def test_search_rejects_malformed_response():
+    client = make_client([FakeResponse(payload={"stellenangebote": {}})])
+    with pytest.raises(JobsucheResponseError, match="muss eine Liste sein"):
+        client.search()
+
+
+def test_search_rejects_non_object_offer():
+    client = make_client([FakeResponse(payload={"stellenangebote": ["invalid"]})])
+    with pytest.raises(JobsucheResponseError, match="kein JSON-Objekt"):
+        client.search()
+
+
+def test_search_rejects_non_object_json():
+    client = make_client([FakeResponse(payload=[])])
+    with pytest.raises(JobsucheResponseError, match="JSON-Objekt wurde erwartet"):
+        client.search()
+
+
+def test_search_rejects_invalid_json():
+    class InvalidJsonResponse(FakeResponse):
+        def json(self):
+            raise ValueError("invalid JSON body")
+
+    client = make_client([InvalidJsonResponse()])
+    with pytest.raises(JobsucheResponseError, match="Ungültiges JSON"):
+        client.search()
+
+
+def test_search_requires_positive_max_results():
+    client = make_client([])
+    with pytest.raises(ValueError, match="positive integer"):
+        client.search(max_results=0)
+    assert client.session.calls == []
 
 
 def test_auth_error_names_env_var():
@@ -82,6 +129,50 @@ def test_server_error_is_retried_then_succeeds():
     ])
     assert client.search(was="x")[0]["refnr"] == "A"
     assert len(client.session.calls) == 2
+
+
+def test_server_error_stops_after_configured_retries():
+    client = JobsucheClient(
+        session=FakeSession([FakeResponse(status_code=503), FakeResponse(status_code=503)]),
+        delay_seconds=0,
+        backoff_seconds=0,
+        max_retries=1,
+    )
+    with pytest.raises(RuntimeError, match="nach 2 Versuchen"):
+        client.search()
+    assert len(client.session.calls) == 2
+
+
+def test_network_error_is_retried():
+    client = make_client([
+        requests.ConnectionError("network unavailable"),
+        FakeResponse(payload={"stellenangebote": []}),
+    ])
+    assert client.search() == []
+    assert len(client.session.calls) == 2
+
+
+def test_search_stops_when_page_contains_no_new_references():
+    page = {"stellenangebote": [{"refnr": f"R{i}"} for i in range(100)]}
+    client = make_client([FakeResponse(payload=page), FakeResponse(payload=page)])
+    result = client.search(max_results=200)
+    assert len(result) == 100
+    assert len(client.session.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_retries": -1},
+        {"max_retries": True},
+        {"delay_seconds": -0.1},
+        {"delay_seconds": float("inf")},
+        {"backoff_seconds": float("nan")},
+    ],
+)
+def test_client_rejects_invalid_retry_configuration(kwargs):
+    with pytest.raises(ValueError):
+        JobsucheClient(**kwargs)
 
 
 def test_job_details_uses_encoded_refnr_in_url():
@@ -159,6 +250,15 @@ def test_score_job_no_signal_is_out_of_domain():
     assert not result["in_domain"]
 
 
+def test_load_profile_rejects_invalid_requirement_weights(tmp_path):
+    profile = copy.deepcopy(PROFILE)
+    profile["requirement_checks"][0]["weight"] = 0
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(profile), encoding="utf-8")
+    with pytest.raises(ValueError, match="positive finite weight"):
+        load_profile(path)
+
+
 # --------------------------------------------------------------------- State
 
 def test_state_roundtrip_and_dedupe(tmp_path):
@@ -171,6 +271,29 @@ def test_state_roundtrip_and_dedupe(tmp_path):
     assert not reloaded.is_new("R1")
     assert reloaded.is_new("R2")
     assert len(reloaded) == 1
+
+
+def test_state_rejects_invalid_json_shape(tmp_path):
+    path = tmp_path / "seen.json"
+    path.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="must be a JSON object"):
+        SeenJobs.load(path)
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        ["--days", "0"],
+        ["--umkreis", "-1"],
+        ["--min-match", "101"],
+        ["--max-details", "-1"],
+        ["--max-results", "0"],
+        ["--delay", "nan"],
+    ],
+)
+def test_cli_rejects_invalid_numeric_options(option):
+    with pytest.raises(SystemExit):
+        build_arg_parser().parse_args(option)
 
 
 # ------------------------------------------------------------ CLI + Pipeline
@@ -236,6 +359,25 @@ def test_collect_mode_only_new_suppresses_seen(tmp_path):
     second = collect_mode(FakeClient(offers, details), PROFILE, "werkstudent", args, state)
     assert second["recommended"] == []
     assert any("--only-new" in j["reason"] for j in second["rejected"])
+
+
+def test_detail_failure_does_not_log_exception_message(tmp_path, caplog):
+    offers = [_offer("GOOD", "Werkstudent Softwareentwicklung Python (m/w/d)")]
+
+    class FailingDetailsClient(FakeClient):
+        def job_details(self, refnr):
+            raise RuntimeError("sensitive-response-body")
+
+    args = build_arg_parser().parse_args(["--state-file", str(tmp_path / "seen.json")])
+    section = collect_mode(
+        FailingDetailsClient(offers, {}),
+        PROFILE,
+        "werkstudent",
+        args,
+        SeenJobs.load(args.state_file),
+    )
+    assert section["rejected"][0]["reason"] == "Details nicht abrufbar (API-Fehler)"
+    assert "sensitive-response-body" not in caplog.text
 
 
 # -------------------------------------------------------------------- Report
